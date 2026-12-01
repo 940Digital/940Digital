@@ -70,6 +70,135 @@ const MAX_EVENTS_PER_SESSION = 300;
 // above what a small business receives; a leaked key cannot flood the figures.
 const MAX_FORM_SUBMISSIONS_PER_HOUR = 30;
 
+// ---- Scripted browsers ---------------------------------------------------
+// Kept in step with findLikelyBots in 940Analytics lib/analytics/siteMetrics.ts
+// (and its copy in 94D_CRM). Visits that fake a referral (the ChatGPT and
+// Gemini tags seen on Roofing Reformation, Nov 2026) run a Chrome many
+// versions old, or a clock that does not fit where they come from. Never
+// applied to a long read or a visit that produced a lead; a lead that arrives
+// later clears the flag again. bot_reason records the rule, so either rule
+// can be undone with one update.
+
+/** A visit longer than this is left alone: more likely a person on an old phone or a VPN. */
+const LONG_READ_SECONDS = 600;
+
+/** A visit that bounced within this many seconds did nothing on the site. */
+const IDLE_SECONDS = 45;
+
+/** Chrome updates itself every four weeks; a real visitor is never this far behind. */
+const CHROME_MAX_VERSIONS_BEHIND = 12;
+
+/** Chrome 136 shipped 2025-04-29; a new major every 28 days since. */
+const CHROME_ANCHOR = { version: 136, at: Date.UTC(2025, 3, 29) };
+const CHROME_CYCLE_MS = 28 * 86400000;
+
+/** Chromium browsers that lag Chrome's version on purpose, and in-app browsers (real people). */
+const CHROME_VERSION_EXEMPT = /; wv\)|samsungbrowser|yabrowser|ucbrowser|huaweibrowser|miuibrowser|electron|fban|fbav|fb_iab|instagram|snapchat|tiktok|musical_ly/i;
+
+const SCRIPTED_REASONS = ["old browser", "time zone"];
+
+function chromeMajor(ua: string | null | undefined): number | null {
+  if (!ua || CHROME_VERSION_EXEMPT.test(ua)) return null;
+  const m = /\bChrome\/(\d+)\./.exec(ua);
+  return m ? Number(m[1]) : null;
+}
+
+function expectedChromeMajor(at: number): number {
+  return CHROME_ANCHOR.version + Math.floor((at - CHROME_ANCHOR.at) / CHROME_CYCLE_MS);
+}
+
+const ZONES_BY_US_STATE: Record<string, string[]> = (() => {
+  const E = "America/New_York", C = "America/Chicago", M = "America/Denver", P = "America/Los_Angeles";
+  return {
+    AL: [C], AK: ["America/Anchorage", "America/Adak"], AZ: ["America/Phoenix", M], AR: [C], CA: [P], CO: [M], CT: [E],
+    DE: [E], DC: [E], FL: [E, C], GA: [E], HI: ["Pacific/Honolulu"], ID: [M, P], IL: [C], IN: [E, C], IA: [C],
+    KS: [C, M], KY: [E, C], LA: [C], ME: [E], MD: [E], MA: [E], MI: [E, C], MN: [C], MS: [C], MO: [C], MT: [M],
+    NE: [C, M], NV: [P, M], NH: [E], NJ: [E], NM: [M], NY: [E], NC: [E], ND: [C, M], OH: [E], OK: [C], OR: [P, M],
+    PA: [E], RI: [E], SC: [E], SD: [C, M], TN: [C, E], TX: [C, M], UT: [M], VT: [E], VA: [E], WA: [P], WV: [E],
+    WI: [C], WY: [M], PR: ["America/Puerto_Rico"],
+  };
+})();
+
+const AMERICAS = new Set(
+  "US CA MX GT BZ SV HN NI CR PA CU JM HT DO PR BS BB TT AG DM GD KN LC VC CO VE GY SR GF EC PE BR BO PY CL AR UY GP MQ AW CW BQ SX BM KY TC VG VI AI MS BL MF PM GL FK".split(" "),
+);
+
+const offsetFormatters = new Map<string, Intl.DateTimeFormat | null>();
+
+function zoneOffsetMinutes(zone: string, at: number): number | null {
+  let f = offsetFormatters.get(zone);
+  if (f === undefined) {
+    try {
+      f = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" });
+    } catch {
+      f = null;
+    }
+    offsetFormatters.set(zone, f);
+  }
+  if (!f) return null;
+  const name = f.formatToParts(new Date(at)).find((p) => p.type === "timeZoneName")?.value ?? "";
+  const m = /GMT(?:([+-])(\d{2}):(\d{2}))?/.exec(name);
+  if (!m) return null;
+  return m[1] ? (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) : 0;
+}
+
+type ScriptedRow = {
+  user_agent: string | null;
+  timezone: string | null;
+  country: string | null;
+  region: string | null;
+  session_start: string;
+};
+
+function timeZoneMismatch(s: ScriptedRow): boolean {
+  const tz = (s.timezone ?? "").trim();
+  const country = (s.country ?? "").trim().toUpperCase();
+  if (!tz || !country) return false;
+  if (/^(utc|gmt|etc\/|universal|zulu)/i.test(tz)) return true;
+  const americanZone = tz.startsWith("America/") || tz.startsWith("US/") || (country === "US" && tz.startsWith("Pacific/"));
+  if ((country === "US" || country === "CA" || country === "MX") && !americanZone) return true;
+  if (!AMERICAS.has(country) && tz.startsWith("America/")) return true;
+  if (country !== "US") return false;
+  const zones = ZONES_BY_US_STATE[(s.region ?? "").trim().toUpperCase()];
+  if (!zones) return false;
+  const at = new Date(s.session_start).getTime();
+  const own = zoneOffsetMinutes(tz, at);
+  if (own === null) return false;
+  return !zones.some((z) => zoneOffsetMinutes(z, at) === own);
+}
+
+/**
+ * Why a finished visit looks scripted, or null. Outdated Chrome always counts;
+ * a clock that does not fit the location only on a visit that left at once,
+ * since alone it can be a person on a VPN or travelling.
+ */
+function scriptedReason(s: ScriptedRow, duration: number | null, isBounce: boolean | null): string | null {
+  if (duration === null || duration > LONG_READ_SECONDS) return null;
+  const v = chromeMajor(s.user_agent);
+  if (v !== null && expectedChromeMajor(new Date(s.session_start).getTime()) - v > CHROME_MAX_VERSIONS_BEHIND) {
+    return "old browser";
+  }
+  if (isBounce === true && duration < IDLE_SECONDS && timeZoneMismatch(s)) return "time zone";
+  return null;
+}
+
+async function hasLead(sessionId: string): Promise<boolean> {
+  const [{ count: ev }, { count: sends }] = await Promise.all([
+    admin.from("events").select("id", { count: "exact", head: true }).eq("session_id", sessionId).eq("event_type", "lead_submit"),
+    admin.from("form_submissions").select("id", { count: "exact", head: true }).eq("session_id", sessionId),
+  ]);
+  return (ev ?? 0) + (sends ?? 0) > 0;
+}
+
+/** A lead proves a person: undo a scripted-browser flag on that visit. */
+function clearScriptedFlag(sessionId: string) {
+  return admin
+    .from("sessions")
+    .update({ is_bot: false, bot_reason: null })
+    .eq("id", sessionId)
+    .in("bot_reason", SCRIPTED_REASONS);
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function clip(v: unknown, max: number): string | null {
@@ -229,6 +358,7 @@ async function recordFormSubmission(req: Request, body: Record<string, unknown>)
     path: clipPath(body.path),
   });
   if (error) return json({ error: error.message }, 500);
+  if (sessionId) await clearScriptedFlag(sessionId);
   return json({ ok: true, linked: sessionId !== null });
 }
 
@@ -356,18 +486,36 @@ Deno.serve(async (req: Request) => {
 
     const { data: existing } = await admin
       .from("sessions")
-      .select("is_bot")
+      .select("is_bot, bot_reason, user_agent, timezone, country, region, session_start")
       .eq("id", session_id)
       .eq("site_id", site_id)
       .maybeSingle();
 
     const tooShort = duration !== null && duration < MIN_HUMAN_SECONDS;
     const tooLong = duration !== null && duration > REALISTIC_MAX_SECONDS;
-    const isBot = Boolean(existing?.is_bot) || tooShort || tooLong;
+    // A scripted-browser flag is judged afresh on every session_end, so a
+    // visit that turns into a long read is let back in.
+    const wasScripted = SCRIPTED_REASONS.includes(String(existing?.bot_reason ?? ""));
+    const flaggedElsewhere = Boolean(existing?.is_bot) && !wasScripted;
+    let scripted: string | null = null;
+    if (existing && !flaggedElsewhere && !tooShort && !tooLong) {
+      scripted = scriptedReason(existing as ScriptedRow, duration, isBounce);
+      if (scripted && (await hasLead(session_id))) scripted = null;
+    }
+    const isBot = flaggedElsewhere || tooShort || tooLong || scripted !== null;
+
+    const patch: Record<string, unknown> = {
+      session_end: new Date().toISOString(),
+      duration_seconds: duration,
+      is_bounce: isBounce,
+      is_bot: isBot,
+    };
+    if (scripted) patch.bot_reason = scripted;
+    else if (wasScripted) patch.bot_reason = null;
 
     const { error } = await admin
       .from("sessions")
-      .update({ session_end: new Date().toISOString(), duration_seconds: duration, is_bounce: isBounce, is_bot: isBot })
+      .update(patch)
       .eq("id", session_id)
       .eq("site_id", site_id);
     if (error) return json({ error: error.message }, 500);
@@ -501,6 +649,7 @@ Deno.serve(async (req: Request) => {
       path: clipPath(body.path),
     });
     if (error) return json({ error: error.message }, 500);
+    if (eventType === "lead_submit") await clearScriptedFlag(session_id);
     return json({ ok: true });
   }
 
