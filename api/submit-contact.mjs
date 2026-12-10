@@ -2,6 +2,7 @@
 // A failed check logs a bot_blocked event through the existing analytics
 // pipeline so the dashboard's "Bots Stopped" stat reflects real activity.
 import { verifySolution } from "altcha-lib/v1";
+import { checkFormLimits } from "./_formGuard.mjs";
 
 const HMAC_KEY = process.env.ALTCHA_HMAC_KEY;
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
@@ -85,7 +86,13 @@ export default async function handler(req, res) {
   }
 
   const body = req.body || {};
-  const { name, business, email, service, message, altcha, website, site_id, session_id } = body;
+  const cap = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+  const { altcha, website, site_id, session_id } = body;
+  const name = cap(body.name, 120).replace(/[\r\n]+/g, " ");
+  const business = cap(body.business, 160);
+  const email = cap(body.email, 200).trim();
+  const service = cap(body.service, 120);
+  const message = cap(body.message, 4000);
 
   // Honeypot: real users never see or fill this field.
   if (website) {
@@ -109,6 +116,12 @@ export default async function handler(req, res) {
   if (!verified) {
     await logBotBlocked(site_id, session_id);
     res.status(400).json({ error: "verification failed" });
+    return;
+  }
+
+  const limited = await checkFormLimits({ site: "940digital", secret: HMAC_KEY, ip: req.headers["x-real-ip"] || "unknown", token: altcha });
+  if (limited) {
+    res.status(429).json({ error: "too many submissions, please try again later" });
     return;
   }
 
